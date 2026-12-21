@@ -218,9 +218,11 @@
     "upsert_pql_analysis_node": "(analysis_id: 'str', name: 'str', description: 'str', pql: 'str') -> 'None'"
   },
   "reset": {
+    "PlaceholderRetry": "class(object)",
     "ResetResult": "class(object)",
     "delete_all_data": "(database_name: 'str | None' = None) -> 'ResetResult'",
     "delete_data_layer": "(database_name: 'str | None' = None) -> 'int'",
+    "delete_placeholder_terms": "(database_name: 'str') -> 'PlaceholderRetry'",
     "delete_semantic_layer": "(database_name: 'str | None' = None) -> 'int'"
   },
   "rules": {

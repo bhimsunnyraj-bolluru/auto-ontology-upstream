@@ -89,6 +89,10 @@ class _StubVdb:
         self.deleted_databases.append(database_name)
         return ["a", "b", "c"]
 
+    def delete_by_ids(self, node_ids: list[str]) -> int:
+        self.deleted_ids = sorted(node_ids)
+        return len(node_ids)
+
 
 #: The data-tier collections besides the catalog's: a reset that leaves one
 #: out keeps answering searches for rows the cascade removed.
@@ -437,3 +441,152 @@ def test_resetting_a_database_that_does_not_exist_is_harmless(world) -> None:
     r.delete_all_data(f"{shop.prefix}-no-such-database")
 
     assert _exists(s.catalog_database, shop.id)
+
+
+# --------------------------------------------------------------------------
+# Retrying placeholder Terms
+# --------------------------------------------------------------------------
+
+
+def _table(database: Database, name: str) -> str:
+    return _add(s.catalog_table, schema_id=database.schema, name=name)
+
+
+def _term(database: Database, table_id: str, label: str, status: str) -> str:
+    term_id = _add(s.term, name=f"{database.prefix}-{label}", generation_status=status)
+    _link(s.table__term, table_id=table_id, term_id=term_id)
+    return term_id
+
+
+def _attribute(database: Database, table_id: str, label: str) -> str:
+    return _add(
+        s.column_attribute,
+        name=f"{database.prefix}-{label}",
+        source_column=label,
+        term_name=f"{database.prefix}-{label}",
+        table_id=table_id,
+    )
+
+
+def _work_list(database: Database) -> set[str]:
+    from auto_ontology.dal.datasources import fetch_all_tables_without_term
+
+    return {row["name"] for row in fetch_all_tables_without_term(database.name)}
+
+
+def test_a_placeholder_table_goes_back_on_the_work_list(world, stub_vdbs) -> None:
+    _, make = world
+    shop = make("shop")
+    failed = shop.table  # "orders"
+    placeholder = _term(shop, failed, "orders-placeholder", "fallback")
+    stale = [_attribute(shop, failed, "vbeln"), _attribute(shop, failed, "lifsk")]
+    good = _table(shop, "customers")
+    kept_term = _term(shop, good, "customer", "generated")
+    kept_attr = _attribute(shop, good, "kunnr")
+
+    result = r.delete_placeholder_terms(shop.name)
+
+    assert result.tables == ["public.orders"]
+    assert not _exists(s.term, placeholder)
+    assert not any(_exists(s.column_attribute, a) for a in stale)
+    assert _work_list(shop) == {"orders"}
+    # Survivors: the table itself and the other table's Term and attribute.
+    assert _exists(s.catalog_table, failed)
+    assert _exists(s.term, kept_term) and _exists(s.column_attribute, kept_attr)
+    assert stub_vdbs["semantic"].deleted_ids == sorted([placeholder, *stale])
+    assert result.vectors == 3
+
+
+def test_a_table_with_a_real_term_is_not_retried(world, stub_vdbs) -> None:
+    _, make = world
+    shop = make("shop")
+    real = _term(shop, shop.table, "order", "generated")
+    placeholder = _term(shop, shop.table, "orders-placeholder", "fallback")
+    attr = _attribute(shop, shop.table, "vbeln")
+
+    result = r.delete_placeholder_terms(shop.name)
+
+    assert result.tables == []
+    assert _exists(s.term, real) and _exists(s.term, placeholder)
+    assert _exists(s.column_attribute, attr)
+    assert not hasattr(stub_vdbs["semantic"], "deleted_ids")
+
+
+def test_a_reviewed_attribute_keeps_its_placeholder_table(world) -> None:
+    _, make = world
+    shop = make("shop")
+    placeholder = _term(shop, shop.table, "orders-placeholder", "fallback")
+    attr = _attribute(shop, shop.table, "vbeln")
+    _link(s.column_attribute_review, attribute_id=attr)
+
+    result = r.delete_placeholder_terms(shop.name)
+
+    assert result.tables == [] and result.kept_reviewed == ["public.orders"]
+    assert _exists(s.term, placeholder) and _exists(s.column_attribute, attr)
+
+
+def test_a_placeholder_shared_with_a_kept_table_survives(world) -> None:
+    _, make = world
+    shop = make("shop")
+    other = _table(shop, "customers")
+    _term(shop, other, "customer", "generated")
+    shared = _term(shop, shop.table, "shared-placeholder", "fallback")
+    _link(s.table__term, table_id=other, term_id=shared)
+    attr = _attribute(shop, shop.table, "vbeln")
+
+    result = r.delete_placeholder_terms(shop.name)
+
+    assert result.tables == [] and result.kept_shared == ["public.orders"]
+    assert _exists(s.term, shared) and _exists(s.column_attribute, attr)
+
+
+def test_a_placeholder_shared_by_two_placeholder_tables_goes(world) -> None:
+    _, make = world
+    shop = make("shop")
+    other = _table(shop, "customers")
+    shared = _term(shop, shop.table, "shared-placeholder", "fallback")
+    _link(s.table__term, table_id=other, term_id=shared)
+
+    result = r.delete_placeholder_terms(shop.name)
+
+    assert result.tables == ["public.customers", "public.orders"]
+    assert not _exists(s.term, shared)
+
+
+def test_a_shared_placeholder_into_another_database_is_kept(world) -> None:
+    _, make = world
+    shop, warehouse = make("shop"), make("warehouse")
+    shared = _term(shop, shop.table, "shared-placeholder", "fallback")
+    _link(s.table__term, table_id=warehouse.table, term_id=shared)
+    _term(warehouse, warehouse.table, "stock", "generated")
+
+    result = r.delete_placeholder_terms(shop.name)
+
+    assert result.tables == [] and result.kept_shared == ["public.orders"]
+    assert _exists(s.term, shared)
+
+
+def test_another_databases_placeholders_are_left_alone(world) -> None:
+    _, make = world
+    shop, warehouse = make("shop"), make("warehouse")
+    ours = _term(shop, shop.table, "orders-placeholder", "fallback")
+    theirs = _term(warehouse, warehouse.table, "stock-placeholder", "fallback")
+    their_attr = _attribute(warehouse, warehouse.table, "matnr")
+
+    result = r.delete_placeholder_terms(shop.name)
+
+    assert result.tables == ["public.orders"]
+    assert not _exists(s.term, ours)
+    assert _exists(s.term, theirs) and _exists(s.column_attribute, their_attr)
+
+
+def test_nothing_to_retry_touches_nothing(world, stub_vdbs) -> None:
+    _, make = world
+    shop = make("shop")
+    real = _term(shop, shop.table, "order", "generated")
+
+    result = r.delete_placeholder_terms(shop.name)
+
+    assert (result.tables, result.vectors) == ([], 0)
+    assert _exists(s.term, real)
+    assert not hasattr(stub_vdbs["semantic"], "deleted_ids")

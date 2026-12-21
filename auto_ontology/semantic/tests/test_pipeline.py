@@ -387,3 +387,34 @@ def test_table_aggregations_follow_their_own_flag_only(
     assert mock_process.call_args.kwargs["extract_table_sql_attributes"] is expected
     # The history flag belongs to the cross-table pass, not to the per-table one.
     assert "sql_attributes_from_history_enabled" not in reads
+
+
+@patch("auto_ontology.semantic.pipeline.delete_placeholder_terms")
+@patch("auto_ontology.semantic.pipeline.load_domain_summary", return_value=None)
+@patch("auto_ontology.semantic.pipeline.fetch_all_tables_without_term")
+def test_placeholders_are_cleared_before_the_work_list_only_when_asked(
+    mock_fetch_tables: MagicMock,
+    _mock_summary: MagicMock,
+    mock_delete: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from auto_ontology.dal.reset import PlaceholderRetry
+    from auto_ontology.semantic import pipeline
+
+    order: list[str] = []
+    mock_delete.side_effect = lambda database_name: (
+        order.append(f"retry {database_name}")
+        or PlaceholderRetry(["sapabap1.vbap"], [], [], 2)
+    )
+    mock_fetch_tables.side_effect = lambda database_name: (
+        order.append(f"work list {database_name}") or []
+    )
+
+    monkeypatch.setattr(pipeline, "RETRY_PLACEHOLDER_TERMS", False)
+    compile_semantic_layer("dbx")
+    assert order == ["work list dbx"]
+
+    order.clear()
+    monkeypatch.setattr(pipeline, "RETRY_PLACEHOLDER_TERMS", True)
+    compile_semantic_layer("dbx")
+    assert order == ["retry dbx", "work list dbx"]

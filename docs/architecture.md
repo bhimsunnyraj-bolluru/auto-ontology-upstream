@@ -190,7 +190,8 @@ time. All LLM calls in compilation use the `REASONING` model, capped at
   semantic foreign key each join uses, so turning one off doesn't stick.
 - When the model fails to name a term, compilation stores a placeholder term
   (generation status `fallback`) instead and logs its name. The table then has a term,
-  so later compilations skip it; edit the placeholder by hand, or reset the
+  so later compilations skip it; edit the placeholder by hand, set
+  `SEMANTIC_RETRY_PLACEHOLDERS=true` to retry such tables on each pass, or reset the
   semantic layer to regenerate it.
 - Certifying a name, description, or attribute marks it as reviewed in the UI
   and in search results. It doesn't change how the agent retrieves.
@@ -362,6 +363,7 @@ client reaches the ReAct agent through `ask_question`, which calls
 | Environment (`.env`, Helm values) | `REASONING_*`, `NON_REASONING_*`, `EMBED_*`, `RERANK_*`, `DEFAULT_MODELS_*` | Every model call |
 | Environment | `KUMO_RFM_API_URL`, `KUMO_RFM_API_KEY`, `KUMO_PREDICTION_ENABLED`, `KUMO_MAX_*` | Predictions |
 | Environment | `TEXT_TO_SQL_REACT_*` | ReAct limits (see [Limits](#limits)) and the optional `submit` checks |
+| Environment | `SEMANTIC_RETRY_PLACEHOLDERS` | Whether each compilation pass retries tables whose terms are all placeholders |
 | Environment | `SEMANTIC_LLM_MAX_INFLIGHT`, `SEMANTIC_FK_VALIDATION_ENABLED`, `TABLE_SQL_ATTRIBUTES_ENABLED` | Compilation concurrency, whether foreign key inference queries the source, and whether terms get table-derived SQL attributes. The last two replace `PREVENT_SEMANTIC_FK_DB_QUERIES` (inverted: `true` there is `SEMANTIC_FK_VALIDATION_ENABLED=false`) and `ENABLE_TABLE_SQL_ATTRIBUTES`, which are no longer read |
 
 [`.env.example`](../.env.example) documents every environment variable.

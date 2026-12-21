@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from types import TracebackType
 
+from auto_ontology.dal.reset import delete_placeholder_terms
 from auto_ontology.dal.datasources import (
     fetch_all_tables_without_term,
     fetch_table_context,
@@ -27,6 +29,14 @@ from auto_ontology.semantic.visit_enter import process_table, reset_sampling_bre
 logger = logging.getLogger(__name__)
 
 _WORKERS = 3
+
+# Retry tables whose Terms are all placeholders: their placeholders are removed
+# at the start of the pass, which puts them back on the work list. Off by
+# default because a table the model always fails on is then retried, at the
+# cost of its model calls, on every pass.
+RETRY_PLACEHOLDER_TERMS = os.environ.get(
+    "SEMANTIC_RETRY_PLACEHOLDERS", ""
+).strip().lower() in {"1", "true", "yes", "on"}
 _FAILED_TABLE_LOG_LIMIT = 20
 
 # Returned by a table worker whose processing raised, so the run can tell a
@@ -193,6 +203,21 @@ def compile_semantic_layer(
     # must not stay un-sampled for this one.
     reset_sampling_breaker(database_name)
     summary = domain_summary or load_domain_summary(database_name)
+    if RETRY_PLACEHOLDER_TERMS:
+        retry = delete_placeholder_terms(database_name)
+        if retry.tables:
+            logger.info(
+                "Retrying %d table(s) whose Terms were placeholders: %s",
+                len(retry.tables),
+                ", ".join(retry.tables),
+            )
+        if retry.kept_reviewed or retry.kept_shared:
+            logger.info(
+                "Not retrying placeholder table(s) with a reviewed attribute (%s) "
+                "or a Term shared with another table (%s)",
+                ", ".join(retry.kept_reviewed) or "none",
+                ", ".join(retry.kept_shared) or "none",
+            )
     tables = sorted(
         fetch_all_tables_without_term(database_name),
         key=lambda table: _table_commit_key(database_name, table),

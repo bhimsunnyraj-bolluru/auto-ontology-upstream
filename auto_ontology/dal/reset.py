@@ -455,3 +455,156 @@ def delete_all_data(database_name: str | None = None) -> ResetResult:
         result.semantic_rows,
     )
     return result
+
+
+@dataclass
+class PlaceholderRetry:
+    """What :func:`delete_placeholder_terms` removed so the next pass retries it."""
+
+    #: ``schema.table`` of each table whose placeholder Terms were removed.
+    tables: list[str]
+    #: Tables left as they are because a person reviewed one of their attributes.
+    kept_reviewed: list[str]
+    #: Tables left as they are because a placeholder Term is shared with a table
+    #: that keeps its Terms.
+    kept_shared: list[str]
+    #: pgvector rows deleted for the removed Terms and attributes.
+    vectors: int
+
+
+def delete_placeholder_terms(database_name: str) -> PlaceholderRetry:
+    """Remove placeholder Terms so the next compile pass retries their tables.
+
+    Compilation only visits tables that have no Term
+    (``fetch_all_tables_without_term``), so a table whose Term step failed and
+    got a placeholder (``generation_status = 'fallback'``) is never tried again.
+    This removes such a table's placeholder Terms and its column attributes,
+    which puts it back on that work list. Only tables of *database_name* whose
+    Terms are **all** placeholders qualify, and two kinds are left alone:
+
+    * a table with a reviewed column attribute: a person's review is not thrown
+      away to retry a model call;
+    * a table whose placeholder Term also represents a table that keeps its
+      Terms: removing that Term would take it from the other table too.
+
+    Semantic FKs, attribute links and reviews of the removed rows follow by
+    ``ON DELETE CASCADE``; the FK stage relinks unlinked columns on the next
+    pass. The pgvector rows of the removed Terms and attributes are deleted
+    after the rows commit, for the reason given on
+    :func:`_delete_semantic_vectors`.
+    """
+    term_status = s.table__term.join(s.term, s.term.c.id == s.table__term.c.term_id)
+    with write_transaction():
+        candidates = store().query_read(
+            select(
+                s.catalog_table.c.id,
+                s.catalog_table.c.name,
+                s.catalog_schema.c.name.label("schema_name"),
+            )
+            .select_from(
+                s.catalog_table.join(
+                    s.catalog_schema,
+                    s.catalog_schema.c.id == s.catalog_table.c.schema_id,
+                )
+            )
+            .where(
+                s.catalog_table.c.id.in_(_table_ids(database_name)),
+                s.catalog_table.c.id.in_(
+                    select(s.table__term.c.table_id)
+                    .select_from(term_status)
+                    .where(s.term.c.generation_status == "fallback")
+                ),
+                s.catalog_table.c.id.notin_(
+                    select(s.table__term.c.table_id)
+                    .select_from(term_status)
+                    .where(s.term.c.generation_status != "fallback")
+                ),
+            )
+            .order_by(s.catalog_schema.c.name, s.catalog_table.c.name)
+        )
+        names = {row["id"]: f"{row['schema_name']}.{row['name']}" for row in candidates}
+        ids = list(names)
+        if not ids:
+            return PlaceholderRetry([], [], [], 0)
+
+        reviewed = {
+            row["table_id"]
+            for row in store().query_read(
+                select(s.column_attribute.c.table_id)
+                .select_from(
+                    s.column_attribute.join(
+                        s.column_attribute_review,
+                        s.column_attribute_review.c.attribute_id
+                        == s.column_attribute.c.id,
+                    )
+                )
+                .where(s.column_attribute.c.table_id.in_(ids))
+                .distinct()
+            )
+        }
+        # A Term linked to a candidate and to any table outside the candidates.
+        shared_terms = (
+            select(s.table__term.c.term_id)
+            .where(s.table__term.c.table_id.notin_(ids))
+            .scalar_subquery()
+        )
+        shared = {
+            row["table_id"]
+            for row in store().query_read(
+                select(s.table__term.c.table_id)
+                .where(
+                    s.table__term.c.table_id.in_(ids),
+                    s.table__term.c.term_id.in_(shared_terms),
+                )
+                .distinct()
+            )
+        }
+        retry = [table_id for table_id in ids if table_id not in reviewed | shared]
+        term_ids: list[str] = []
+        attribute_ids: list[str] = []
+        if retry:
+            term_ids = [
+                row["id"]
+                for row in store().query_write(
+                    delete(s.term)
+                    .where(
+                        s.term.c.generation_status == "fallback",
+                        s.term.c.id.in_(
+                            select(s.table__term.c.term_id).where(
+                                s.table__term.c.table_id.in_(retry)
+                            )
+                        ),
+                    )
+                    .returning(s.term.c.id)
+                )
+            ]
+            attribute_ids = [
+                row["id"]
+                for row in store().query_write(
+                    delete(s.column_attribute)
+                    .where(s.column_attribute.c.table_id.in_(retry))
+                    .returning(s.column_attribute.c.id)
+                )
+            ]
+
+    vectors = 0
+    if term_ids or attribute_ids:
+        vectors = get_semantic_vdb().delete_by_ids(term_ids + attribute_ids)
+    result = PlaceholderRetry(
+        tables=sorted(names[t] for t in retry),
+        kept_reviewed=sorted(names[t] for t in ids if t in reviewed),
+        kept_shared=sorted(names[t] for t in ids if t in shared and t not in reviewed),
+        vectors=vectors,
+    )
+    logger.info(
+        "delete_placeholder_terms(%s): %d table(s) to retry, %d Term(s) and %d "
+        "attribute(s) removed, %d pgvector row(s); kept %d reviewed, %d shared",
+        database_name,
+        len(result.tables),
+        len(term_ids),
+        len(attribute_ids),
+        vectors,
+        len(result.kept_reviewed),
+        len(result.kept_shared),
+    )
+    return result
