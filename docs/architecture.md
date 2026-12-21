@@ -192,6 +192,13 @@ time. All LLM calls in compilation use the `REASONING` model, capped at
   (generation status `fallback`) instead and logs its name. The table then has a term,
   so later compilations skip it; edit the placeholder by hand, or reset the
   semantic layer to regenerate it.
+- When the embedding endpoint is down during a compilation, terms and
+  attributes are still written but get no vectors, and later compilations
+  don't add them (they skip tables that have a term), so search and chat can't
+  find them. Rebuild one database's vectors without any LLM call:
+  `python -m auto_ontology.semantic.reembed --database-name <name>`. It is
+  idempotent, clears the values of `PII`-tagged columns first, and stops early
+  when the first terms all fail.
 - Certifying a name, description, or attribute marks it as reviewed in the UI
   and in search results. It doesn't change how the agent retrieves.
 - Import and export model definitions as Ossie YAML with **Settings → Import /

@@ -1344,6 +1344,35 @@ def fetch_terms_and_attributes_for_table(
     return [dict(r) for r in terms], [dict(r) for r in attrs]
 
 
+def fetch_semantic_table_ids(database_name: str) -> list[str]:
+    """Ids of the tables of *database_name* that carry a semantic Term.
+
+    The tables a compile has written, in a stable order: what
+    :mod:`auto_ontology.semantic.reembed` walks to rebuild their vectors.
+    """
+    rows = store().query_read(
+        select(s.catalog_table.c.id)
+        .distinct()
+        .select_from(
+            s.table__term.join(s.term, s.term.c.id == s.table__term.c.term_id)
+            .join(s.catalog_table, s.catalog_table.c.id == s.table__term.c.table_id)
+            .join(
+                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
+            )
+            .join(
+                s.catalog_database,
+                s.catalog_database.c.id == s.catalog_schema.c.database_id,
+            )
+        )
+        .where(
+            s.catalog_database.c.name == database_name,
+            s.term.c.source == SEMANTIC_SOURCE,
+        )
+        .order_by(s.catalog_table.c.id)
+    )
+    return [str(r["id"]) for r in rows]
+
+
 def fetch_term_and_column_attributes_for_embedding(
     term_id: str,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:

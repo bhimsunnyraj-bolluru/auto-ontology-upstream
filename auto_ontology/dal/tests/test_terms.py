@@ -1169,3 +1169,37 @@ def test_filters_narrow_the_list_and_the_total_agrees(world) -> None:
     assert t.count_terms(search=world.prefix, filters=both) == 0
 
     assert len(_listed(world, filters={})) == 2
+
+
+# --------------------------------------------------------------------------
+# The tables a vector rebuild walks
+# --------------------------------------------------------------------------
+
+
+def test_semantic_table_ids_are_the_compiled_tables_of_one_database(world) -> None:
+    """Only tables with a semantic Term, only in the named database, each once."""
+    orders = world.table("orders")
+    items = world.table("items")
+    world.table("not_compiled")
+    imported = world.table("imported")
+    world.term("Order", represents=("orders",))
+    world.term("Document", represents=("orders", "items"))
+    world.term("Imported", represents=("imported",), source="model_interchange")
+
+    other = World(f"t-{uuid.uuid4().hex[:8]}")
+    try:
+        other.table("orders")
+        other.term("Order", represents=("orders",))
+
+        ids = t.fetch_semantic_table_ids(world.prefix)
+    finally:
+        store().query_write(
+            s.catalog_database.delete().where(s.catalog_database.c.id == other.database)
+        )
+        store().query_write(
+            s.term.delete().where(s.term.c.name.like(f"{other.prefix}%"))
+        )
+
+    assert sorted(ids) == sorted([str(orders), str(items)])
+    assert str(imported) not in ids
+    assert t.fetch_semantic_table_ids(f"{world.prefix}-missing") == []
